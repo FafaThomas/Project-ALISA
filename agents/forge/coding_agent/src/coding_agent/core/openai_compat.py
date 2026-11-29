@@ -43,6 +43,7 @@ from urllib.request import Request, urlopen
 
 from .env import env_value, load_local_env
 from .llm import LLMError, OutputLimitError, ProviderUnavailableError, RateLimitError, _positive_env, parse_json_object
+from .quota import BudgetExhaustedError, budget_for, limits_for, prices_for, tracker
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_BASE = "https://api.openai.com/v1"
@@ -50,6 +51,9 @@ DEFAULT_TIMEOUT = 300.0
 RETRY_DELAYS = (2.0, 5.0, 10.0)
 MAX_RATE_LIMIT_WAIT = 20.0  # a 429 asking to wait longer than this falls back to the local model instead
 DROPPABLE = ("temperature", "reasoning_effort", "max_completion_tokens")
+# With a budget, each request's output is capped so its cost has a known ceiling (reasoning tokens count).
+BUDGET_MAX_OUTPUT_TOKENS = 16_000
+UNBOUNDED_OUTPUT_TOKENS = 128_000  # assumed when the server refused an output cap: such calls can't fit a budget
 
 
 def _duration(text: str) -> float | None:
@@ -84,9 +88,13 @@ class OpenAICompatClient:
         self.sleep = time.sleep
         self.quota_key = f"openai:{self.model}"
         self.last_usage: dict[str, int] = {}
+        self.last_cost = 0.0  # USD, when prices are set
+        # A hard spending cap (OPENAI_BUDGET_USD): every request's output must be capped to price it.
+        self.budget = budget_for("openai")
+        self.prices = prices_for("openai", self.model)
+        if self.budget and self.max_output_tokens is None:
+            self.max_output_tokens = BUDGET_MAX_OUTPUT_TOKENS
         # What earlier processes learned about this model on this server (no 400 to relearn it).
-        from .quota import tracker
-
         learned = tracker().learned(self.quota_key)
         same_server = learned.get("base") == self.base_url
         self.schema_mode = (learned.get("schema_mode") if same_server else None) or "json_schema"  # then json_object, text
@@ -146,8 +154,6 @@ class OpenAICompatClient:
             LOGGER.info("openai:%s: structured output not supported as sent; using %s", self.model, self.schema_mode)
             adapted = True
         if adapted:
-            from .quota import tracker
-
             tracker().remember(self.quota_key, base=self.base_url, dropped=sorted(self.dropped),
                                schema_mode=self.schema_mode)
         return adapted
@@ -162,9 +168,7 @@ class OpenAICompatClient:
         if not self.api_key and self.base_url == DEFAULT_BASE:
             raise ProviderUnavailableError(
                 f"OPENAI_API_KEY is not set (needed for openai:{self.model}); add it to the ALISA .env")
-        from .quota import limits_for, tracker
-
-        self.last_usage = {}
+        self.last_usage, self.last_cost = {}, 0.0
         estimated = (len(system) + len(prompt)) // 4 + 1024
         tracker().before_call(self.quota_key, limits_for("openai", self.model), estimated)
         started = time.monotonic()
@@ -199,9 +203,11 @@ class OpenAICompatClient:
         attempt, adaptations = 0, 0
         while True:
             payload = build()
+            held = self._reserve(payload)
             try:
-                return self._post(payload)
+                data = self._post(payload)
             except HTTPError as exc:
+                self._settle(held, 0.0)  # an error response is not billed
                 body = exc.read().decode("utf-8", errors="replace")
                 detail = " ".join(body.split())[:300]
                 try:
@@ -226,7 +232,14 @@ class OpenAICompatClient:
                     raise LLMError(f"openai:{self.model} returned HTTP {exc.code}: {detail}") from exc
                 problem = f"HTTP {exc.code} {detail}"
             except (URLError, TimeoutError, OSError) as exc:
+                self._settle(held, held)  # it may have been processed and billed: count the most it could cost
                 problem = f"request failed ({exc})"
+            except BaseException:
+                self._settle(held, held)
+                raise
+            else:
+                self._settle(held, self._cost(data, held))
+                return data
             if attempt >= self.retries:
                 raise ProviderUnavailableError(
                     f"openai:{self.model} unavailable after {attempt + 1} attempt(s) "
@@ -236,10 +249,42 @@ class OpenAICompatClient:
             self.sleep(delay)
             attempt += 1
 
+    # ------------------------------------------------------------------ budget
+    def _reserve(self, payload: dict[str, Any]) -> float:
+        """Hold the most this request could cost against the budget (USD), or refuse it. 0 without a budget."""
+        if not self.budget:
+            return 0.0
+        if self.prices is None:
+            raise BudgetExhaustedError(
+                f"openai:{self.model} has no price, so OPENAI_BUDGET_USD can't be enforced for it: set "
+                f"OPENAI_PRICE_{re.sub(r'[^A-Za-z0-9]+', '_', self.model).upper()}=input,cached_input,output "
+                "(USD per 1M tokens)")
+        output_cap = int(payload.get("max_completion_tokens") or UNBOUNDED_OUTPUT_TOKENS)
+        input_tokens = len(json.dumps(payload)) // 3 + 16  # generous: a token is usually about 4 characters
+        amount = self.prices.cost(input_tokens, 0, output_cap)
+        tracker().reserve(self.budget[0], self.budget[1], amount, f"this openai:{self.model} request")
+        return amount
+
+    def _settle(self, held: float, actual: float) -> None:
+        if self.budget:
+            tracker().settle(self.budget[0], held, actual)
+            self.last_cost = actual
+
+    def _cost(self, data: dict[str, Any], held: float) -> float:
+        """What a reply cost, from its usage figures; the amount held when it has none."""
+        usage = data.get("usage")
+        if not self.prices or not isinstance(usage, dict) or "prompt_tokens" not in usage:
+            return held
+        cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        cost = self.prices.cost(int(usage.get("prompt_tokens") or 0), cached, int(usage.get("completion_tokens") or 0))
+        if self.budget:
+            spent = tracker().budgets().get(self.budget[0], {}).get("spent", 0.0)
+            LOGGER.info("openai:%s cost $%.4f; budget %s: $%.4f of $%.2f spent", self.model, cost,
+                        self.budget[0].removeprefix("budget:"), float(spent) + cost, self.budget[1])
+        return cost
+
     def _rate_limited(self, exc: HTTPError, error: dict[str, Any], detail: str) -> float | None:
         """Seconds to wait before retrying a 429, or None to fall back now (and bench the model)."""
-        from .quota import tracker
-
         if error.get("code") == "insufficient_quota" or error.get("type") == "insufficient_quota":
             tracker().bench(self.quota_key, 3600.0, daily=True)  # billing: not something waiting fixes
             return None

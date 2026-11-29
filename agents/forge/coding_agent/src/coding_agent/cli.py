@@ -303,6 +303,26 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_budget(args: argparse.Namespace) -> int:
+    """Spending against each hosted-provider budget (OPENAI_BUDGET_USD and the like)."""
+    from .core.quota import budget_for, tracker
+
+    recorded = tracker().budgets()
+    active = {key: limit for key, limit in (budget_for(p) or (None, None) for p in ("openai", "gemini")) if key}
+    if not recorded and not active:
+        print("No budget is set. Set OPENAI_BUDGET_USD (and OPENAI_BUDGET_NAME) in the ALISA .env.")
+        return 0
+    for key in sorted(set(recorded) | set(active)):
+        entry = recorded.get(key, {})
+        limit = active.get(key, entry.get("limit"))
+        spent = float(entry.get("spent", 0.0))
+        left = f", ${float(limit) - spent:.4f} left" if limit is not None else ""
+        state = "active" if key in active else "not active"
+        print(f"{key.removeprefix('budget:')}: ${spent:.4f} of ${float(limit or 0):.2f} spent{left} "
+              f"over {int(entry.get('calls', 0))} request(s) ({state})")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from .api import CodingAgentService, serve
 
@@ -362,6 +382,9 @@ def build_parser() -> argparse.ArgumentParser:
     scaffold.add_argument("--check", action="store_true", help="report missing or invalid entry files")
     scaffold.add_argument("--force", action="store_true", help="overwrite existing entry files")
     scaffold.set_defaults(func=cmd_scaffold)
+
+    budget = sub.add_parser("budget", help="show spending against hosted-model budgets (OPENAI_BUDGET_USD)")
+    budget.set_defaults(func=cmd_budget)
 
     serve = sub.add_parser("serve", help="serve the agent, or one unit, over HTTP")
     serve.add_argument("--allow-root", action="append", required=True, help="workspace root the service may use")
