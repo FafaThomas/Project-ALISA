@@ -305,10 +305,12 @@ def cmd_scaffold(args: argparse.Namespace) -> int:
 
 def cmd_budget(args: argparse.Namespace) -> int:
     """Spending against each hosted-provider budget (OPENAI_BUDGET_USD and the like)."""
+    from .core.llm import compatible_providers
     from .core.quota import budget_for, tracker
 
     recorded = tracker().budgets()
-    active = {key: limit for key, limit in (budget_for(p) or (None, None) for p in ("openai", "gemini")) if key}
+    providers = ("openai", "gemini", *compatible_providers())
+    active = {key: limit for key, limit in (budget_for(p) or (None, None) for p in providers) if key}
     if not recorded and not active:
         print("No budget is set. Set OPENAI_BUDGET_USD (and OPENAI_BUDGET_NAME) in the ALISA .env.")
         return 0
