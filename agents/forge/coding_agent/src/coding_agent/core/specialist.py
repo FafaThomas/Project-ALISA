@@ -99,6 +99,12 @@ def project_facts(changes: ChangeSet, files: list[str]) -> str:
         return ""
 
 
+def current_files(changes: ChangeSet) -> list[str]:
+    """The project's files as the run sees them now: on disk, plus the ones it created, minus the ones it
+    deleted. With ``changes.current`` as the reader, this is what a prompt's context must show."""
+    return sorted(ProjectView.of(changes).files)
+
+
 def produced_interfaces(changes: ChangeSet, exclude: set[str], budget: int = 5000) -> str:
     """What teammates already wrote this run: Python files with their signatures, others by name."""
     blocks: list[str] = []
@@ -166,9 +172,11 @@ class Specialist:
 
     def _ask(
         self, request: CodingRequest, sections: list[str], *, query: str,
-        focus_files: list[str] | None = None, reader=None, as_lead: bool = False,
-        schema_override: dict[str, Any] | None = None, instructions: str | None = None,
+        focus_files: list[str] | None = None, reader=None, files: list[str] | None = None,
+        as_lead: bool = False, schema_override: dict[str, Any] | None = None, instructions: str | None = None,
     ) -> dict[str, Any]:
+        """One model call. During a run, pass ``reader`` and ``files`` (see ``current_files``) so the context
+        shows the project as the run has changed it, not as it was on disk."""
         fixed_parts = [request_md(request), unit_context_md(self.role, self.tree), *sections]
         for extra in self._extensions("extra_context") if self.workspace_root is not None else []:
             try:
@@ -179,7 +187,7 @@ class Specialist:
             if text:
                 fixed_parts.append(f"## {self.role.name} tools\n{text}")
         fixed = "\n\n".join(p for p in fixed_parts if p)
-        bundle = self.provider.gather(query, self.role, focus_files=focus_files, reader=reader)
+        bundle = self.provider.gather(query, self.role, focus_files=focus_files, reader=reader, files=files)
         budget = max(2000, self.prompt_budget - len(fixed))
         prompt = f"{fixed}\n\n## Context ({bundle.strategy})\n{bundle.render(budget)}"
         schema = schema_override or (WORK_ITEMS_SCHEMA if as_lead else SCHEMA_BY_KIND[self.role.kind])
@@ -335,7 +343,7 @@ class Specialist:
         sections.append(f"## Team decisions\n{board.render()}")
         query = f"{request.task}\n{item.title}\n{item.description}"
         return self._ask(request, sections, query=query, focus_files=[only] if only else item.files,
-                         reader=changes.current)
+                         reader=changes.current, files=current_files(changes))
 
     def _build_per_file(self, request: CodingRequest, board: Blackboard, item: WorkItem,
                         all_items: list[WorkItem], changes: ChangeSet) -> RoleOutput:
@@ -403,7 +411,8 @@ class Specialist:
                                 f"```\n{before[:12000]}\n```")
         # Also show the files that point at a problem file (settings.py for a missing wsgi.py).
         related = sorted({p["related"] for p in problems if p.get("related")} - set(files))
-        return self._ask(request, sections, query=listing, focus_files=files + related, reader=changes.current)
+        return self._ask(request, sections, query=listing, focus_files=files + related, reader=changes.current,
+                         files=current_files(changes))
 
     def _do_review(
         self, request: CodingRequest, board: Blackboard, subject: list[tuple[str, str, str]], *,
@@ -480,7 +489,7 @@ class Specialist:
         ]
         try:
             reply = self._ask(request, sections, query=request.task, focus_files=entry_points,
-                              reader=changes.current, schema_override=TEST_PLAN_SCHEMA,
+                              reader=changes.current, files=current_files(changes), schema_override=TEST_PLAN_SCHEMA,
                               instructions=TEST_PLAN_INSTRUCTIONS)
         except LLMError as exc:
             return [], self._failed("test-plan", exc)

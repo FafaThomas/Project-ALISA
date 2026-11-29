@@ -1,9 +1,13 @@
 import pytest
+from conftest import ScriptedLLM
 
+from coding_agent import CodingAgent
 from coding_agent.core.context import ForgeRAGContextProvider, MarkdownContextProvider, build_context_provider
 from coding_agent.core.models import CodingRequest, InvocationContext, InvocationSource
 from coding_agent.core.registry import get_role
 from coding_agent.core.workspace import Workspace
+
+UI = InvocationContext(source=InvocationSource.UI)
 
 
 class FakeRetriever:
@@ -138,3 +142,71 @@ def test_rag_failure_falls_back_to_lexical(tmp_path):
     text = provider.gather("invoice total", get_role("python_developer")).render(20000)
     assert "Forge retrieval was unavailable" in text
     assert "Related source src/invoice.py" in text
+
+
+# ---------------------------------------------------------------- the run's own state, not the disk's
+def test_the_file_map_and_related_source_include_what_the_run_created_and_drop_what_it_deleted(tmp_path):
+    provider = MarkdownContextProvider(_workspace(tmp_path))
+    now = {"src/invoice.py": "def total_invoice(items):\n    return sum(items)\n",
+           "src/enemies.py": "def spawn_enemies():\n    return ['BRAND NEW invoice helper']\n"}  # created this run
+    files = ["README.md", "src/enemies.py", "src/invoice.py"]  # src/unrelated.py was deleted this run
+    text = provider.gather("invoice helper", get_role("debugging_specialist"), reader=now.get, files=files).render(20000)
+    file_map = text.split("Workspace file map", 1)[1].split("\n\n", 1)[0]
+    assert "src/enemies.py" in file_map and "src/unrelated.py" not in file_map
+    assert "Related source src/enemies.py" in text and "BRAND NEW invoice helper" in text
+    assert "empty workspace" not in provider.file_map(files=["main.py"])
+    assert "empty workspace" in provider.file_map(files=[])
+
+
+def test_rag_hits_on_files_this_run_changed_show_them_as_they_are_now(tmp_path):
+    retriever = FakeRetriever([
+        {"relative_path": "src/invoice.py", "text": "INDEXED BEFORE THE RUN", "score": 0.9},
+        {"relative_path": "src/unrelated.py", "text": "INDEXED, DELETED THIS RUN", "score": 0.8},
+        {"relative_path": "docs/billing.md", "text": "Invoices are rounded half-even.", "score": 0.7},
+    ])
+    workspace = _workspace(tmp_path)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "billing.md").write_text("Invoices are rounded half-even.", encoding="utf-8")
+    provider = build_context_provider(workspace, InvocationContext(source=InvocationSource.FORGE, knowledge=retriever))
+    now = {"src/invoice.py": "def total_invoice(items):\n    return round(sum(items), 2)  # RUN VERSION\n",
+           "docs/billing.md": workspace.read_text("docs/billing.md")}
+    text = provider.gather("invoice rounding", get_role("debugging_specialist"), reader=now.get,
+                           files=sorted(now)).render(20000)
+    assert "INDEXED BEFORE THE RUN" not in text and "RUN VERSION" in text
+    assert "Related source src/invoice.py (changed this run)" in text
+    assert "INDEXED, DELETED THIS RUN" not in text
+    assert "Forge knowledge: docs/billing.md" in text  # unchanged: the indexed chunk is still right
+
+
+def test_every_prompt_in_a_run_sees_the_run_not_the_disk(tmp_path, monkeypatch):
+    """The Doom test, run 2: the developer rewrote files, then the Debugging Specialist's prompts showed
+    the versions from before the run. Here: one file changed and one created by the build, then a test
+    run that crashes so a repair round happens. No prompt after the build may show the old version."""
+    monkeypatch.setenv("CODING_AGENT_TEST_RUN", "repair")
+    monkeypatch.setenv("CODING_AGENT_TEST_TIMEOUT", "5")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "world.py").write_text('def spawn():\n    return "OLD_SPAWN inside a wall"\n', encoding="utf-8")
+    (ws / "main.py").write_text('from world import spawn\nfrom enemies import wave\n\n'
+                                'if __name__ == "__main__":\n    print(spawn(), wave())\n', encoding="utf-8")
+    built = {"summary": "moved the spawn, added enemies", "files": [
+        {"path": "world.py", "action": "modify",
+         "content": 'def spawn():\n    raise RuntimeError("NEW_SPAWN blocked")\n'},
+        {"path": "enemies.py", "action": "create", "content": 'def wave():\n    return "BRAND_NEW_ENEMY wave"\n'}]}
+
+    def debugger(prompt, schema):
+        if "commands" in (schema or {}).get("properties", {}):
+            return {"summary": "plan", "commands": [{"command": "python main.py", "purpose": "start"}]}
+        return {"summary": "looked", "files": []}
+
+    llm = ScriptedLLM({"python_developer": built, "debugging_specialist": debugger})
+    CodingAgent.with_client(llm).unit("python_developer").run(
+        CodingRequest(task="Fix the world spawn and add an enemies wave", workspace=str(ws)), UI)
+    after_build = [c["prompt"] for c in llm.calls if c["role"] == "debugging_specialist"]
+    assert len(after_build) >= 2  # the test plan and at least one repair round
+    for prompt in after_build:
+        assert "OLD_SPAWN" not in prompt  # the old world.py is gone everywhere
+        file_map = prompt.split("Workspace file map", 1)[1].split("\n\n", 1)[0]
+        assert "enemies.py" in file_map  # the file the run created is part of the project
+    plan = after_build[0]
+    assert "NEW_SPAWN" in plan and "BRAND_NEW_ENEMY" in plan  # related source: the run's versions

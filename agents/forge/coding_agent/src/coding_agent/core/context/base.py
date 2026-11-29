@@ -53,11 +53,16 @@ class ContextProvider(Protocol):
         *,
         focus_files: list[str] | None = None,
         reader: Callable[[str], str | None] | None = None,
+        files: list[str] | None = None,
     ) -> ContextBundle:
         """Context for one specialist working on ``query``.
 
-        ``reader`` returns a file's content as the team currently sees it
-        (proposed changes included); it defaults to reading the workspace.
+        During a run, the context must show the project as the team sees it now, not as it was on disk
+        when the run started: a repair that reads old versions of the files it is fixing can't converge.
+
+        ``reader`` returns a file's content as the team currently sees it (proposed changes included);
+        it defaults to reading the workspace. ``files`` lists the project's files the same way (files the
+        run created included, files it deleted left out); it defaults to the workspace's files.
         """
         ...
 

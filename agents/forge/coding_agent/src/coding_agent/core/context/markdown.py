@@ -101,8 +101,8 @@ class MarkdownContextProvider:
             self._files = self.workspace.list_files()
         return self._files
 
-    def file_map(self, limit: int = 250) -> str:
-        files = self.files()
+    def file_map(self, limit: int = 250, files: list[str] | None = None) -> str:
+        files = self.files() if files is None else sorted(files)
         if not files:
             return "(empty workspace: this is a new project)"
         lines = files[:limit]
@@ -132,15 +132,16 @@ class MarkdownContextProvider:
         path = PurePosixPath(rel)
         return path.suffix.lower() in SOURCE_SUFFIXES or path.name.lower() in SPECIAL_NAMES
 
-    def rank_files(self, query: str, exclude: set[str], read: Reader | None = None) -> list[tuple[float, str]]:
-        """Source files by relevance to ``query``. ``read`` gives a file's content as the team sees it
-        now (the run's changes included); without it, the files on disk."""
+    def rank_files(self, query: str, exclude: set[str], read: Reader | None = None,
+                   files: list[str] | None = None) -> list[tuple[float, str]]:
+        """Source files by relevance to ``query``. ``read`` and ``files`` give the project as the team sees
+        it now (the run's changes included); without them, the files on disk."""
         terms = Counter(tokenize(query))
         if not terms:
             return []
         read = read or self.workspace.read_text
         ranked: list[tuple[float, str]] = []
-        for rel in self.files():
+        for rel in self.files() if files is None else files:
             if rel in exclude or not self._is_source(rel):
                 continue
             path_tokens = set(tokenize(rel))
@@ -172,7 +173,8 @@ class MarkdownContextProvider:
         return f"[lines {start + 1}+]\n{body}"
 
     # --------------------------------------------------------------- protocol
-    def base_bundle(self, role: RoleSpec, focus_files: list[str] | None, reader: Reader | None) -> ContextBundle:
+    def base_bundle(self, role: RoleSpec, focus_files: list[str] | None, reader: Reader | None,
+                    files: list[str] | None = None) -> ContextBundle:
         bundle = ContextBundle(self.strategy)
         conventions = self._read_memory(CONVENTIONS_FILE)
         bundle.add("Project conventions", conventions, f".coding-agent/memory/{CONVENTIONS_FILE}", 5)
@@ -183,7 +185,9 @@ class MarkdownContextProvider:
             bundle.add("Decisions from earlier runs", memory, f".coding-agent/memory/{MEMORY_FILE}", 15)
             for rel, text in self._docs():
                 bundle.add(f"Project doc {rel}", text, rel, 20)
-        bundle.add("Workspace file map", self.file_map(), "workspace", 30)
+        # The run's files as they are now: in run 1 of the Doom test, a repair of three files the run had
+        # written was told "(empty workspace: this is a new project)".
+        bundle.add("Workspace file map", self.file_map(files=files), "workspace", 30)
         read = reader or self.workspace.read_text
         for rel in focus_files or []:
             content = read(rel)
@@ -196,15 +200,17 @@ class MarkdownContextProvider:
         return bundle
 
     def gather(
-        self, query: str, role: RoleSpec, *, focus_files: list[str] | None = None, reader: Reader | None = None
+        self, query: str, role: RoleSpec, *, focus_files: list[str] | None = None, reader: Reader | None = None,
+        files: list[str] | None = None,
     ) -> ContextBundle:
-        bundle = self.base_bundle(role, focus_files, reader)
+        bundle = self.base_bundle(role, focus_files, reader, files)
         if role.kind == "reviewer":
             return bundle  # reviewers get the proposed changes directly
         exclude = set(focus_files or [])
-        # Through ``reader``: a file this run already changed is shown as changed. Read from disk, a repair
-        # saw the version from before the run and reported the build "not applied".
-        for score, rel in self.rank_files(query, exclude, reader)[: self.max_excerpt_files]:
+        # Through ``reader`` and ``files``: a file this run changed is shown as changed, and one it created
+        # can be related source. Read from disk, a repair saw the version from before the run and reported
+        # the build "not applied".
+        for score, rel in self.rank_files(query, exclude, reader, files)[: self.max_excerpt_files]:
             bundle.add(f"Related source {rel}", self.excerpt(rel, query, self.excerpt_chars, reader),
                        f"score {score:.1f}", 40)
         return bundle
