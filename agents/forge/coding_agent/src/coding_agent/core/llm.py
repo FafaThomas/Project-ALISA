@@ -118,6 +118,15 @@ def hosted_fallback_model(provider: str) -> str | None:
     return resolved if split_provider(resolved)[0] != "ollama" else None
 
 
+def fallback_enabled() -> bool:
+    """``FORGE_CODING_AGENT_FALLBACK=off``: a hosted model that can't answer fails the call instead of
+    handing it to another model. For controlled comparisons, where an answer from another model (a
+    hosted fallback, or the local one) would mix configurations, and for a hard spending budget that
+    should stop the work rather than quietly continue it elsewhere."""
+    load_local_env()
+    return (env_value("FORGE_CODING_AGENT_FALLBACK") or "on").strip().lower() not in ("off", "false", "0", "no")
+
+
 def default_client_factory(model: str) -> "LLMClient":
     provider, name = split_provider(model)
     if provider == "gemini":
@@ -168,6 +177,30 @@ class FallbackClient:
             reply = local.generate_json(system, prompt, **kwargs)
             self.last_usage = dict(getattr(local, "last_usage", {}) or {})
             return reply
+
+
+class HostedClient:
+    """A hosted model with no fallback (``FORGE_CODING_AGENT_FALLBACK=off``): its errors fail the call.
+
+    Keeps the provider prefix in ``model`` ("openai:gpt-6.2-astra"), as a FallbackClient does, so a
+    report says which provider answered whether fallback is on or off.
+    """
+
+    def __init__(self, primary: "LLMClient", label: str) -> None:
+        self.primary = primary
+        self.model = self.used_model = label
+        self.fallback_reason = self.fallback_kind = ""
+        self.last_usage: dict[str, int] = {}
+
+    def unload(self) -> bool:
+        return self.primary.unload()
+
+    def generate_json(self, system: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        self.last_usage = {}
+        try:
+            return self.primary.generate_json(system, prompt, **kwargs)
+        finally:
+            self.last_usage = dict(getattr(self.primary, "last_usage", {}) or {})
 
 
 class LLMClient(Protocol):
@@ -399,7 +432,13 @@ class ModelRouter:
             if alias_source:
                 source = f"{source} -> {alias_source}"
             provider = split_provider(model)[0]
-            if provider != "ollama":
+            if provider != "ollama" and not fallback_enabled():
+                key = f"{model}|no-fallback"
+                client = self._by_model.get(key)
+                if client is None:  # no fallback: if it can't answer, the call fails
+                    client = self._by_model[key] = HostedClient(self._model_client(model), model)
+                source = f"{source} (fallback off)"
+            elif provider != "ollama":
                 hosted_fallback = hosted_fallback_model(provider)
                 if hosted_fallback == model:
                     hosted_fallback = None
