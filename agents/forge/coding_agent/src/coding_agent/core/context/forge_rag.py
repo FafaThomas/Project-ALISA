@@ -41,9 +41,10 @@ class ForgeRAGContextProvider:
         return f"{query}\n\nPerspective: {role.name} ({role.responsibility})"
 
     def gather(
-        self, query: str, role: RoleSpec, *, focus_files: list[str] | None = None, reader: Reader | None = None
+        self, query: str, role: RoleSpec, *, focus_files: list[str] | None = None, reader: Reader | None = None,
+        files: list[str] | None = None,
     ) -> ContextBundle:
-        bundle = self.markdown.base_bundle(role, focus_files, reader)
+        bundle = self.markdown.base_bundle(role, focus_files, reader, files)
         bundle.strategy = self.strategy
         if role.kind == "reviewer":
             return bundle
@@ -54,7 +55,7 @@ class ForgeRAGContextProvider:
         except Exception as exc:  # the Forge pipeline is optional at runtime
             LOGGER.warning("Forge retrieval failed, falling back to lexical context: %s", exc)
             bundle.add("Retrieval note", f"Forge retrieval was unavailable ({exc}); using lexical ranking.", "", 35)
-            fallback = self.markdown.gather(query, role, focus_files=focus_files, reader=reader)
+            fallback = self.markdown.gather(query, role, focus_files=focus_files, reader=reader, files=files)
             bundle.sections.extend(s for s in fallback.sections if s.title.startswith("Related source"))
             return bundle
 
@@ -63,6 +64,16 @@ class ForgeRAGContextProvider:
             rel = hit.get("relative_path") or hit.get("artifact_id") or "forge knowledge"
             if rel in skip:
                 continue
+            if reader is not None and hit.get("relative_path"):
+                # The index was built before this run: a file the run changed is shown as it is now, and
+                # one it deleted is left out, so no one works from a version that no longer exists.
+                now = reader(rel)
+                if now != self.markdown.workspace.read_text(rel):
+                    skip.add(rel)
+                    if now is not None:
+                        bundle.add(f"Related source {rel} (changed this run)",
+                                   self.markdown.excerpt(rel, query, self.chunk_chars, reader), "forge hit", 40)
+                    continue
             text = (hit.get("text") or hit.get("summary") or "").strip()
             if not text:
                 continue

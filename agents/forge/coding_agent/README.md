@@ -750,6 +750,18 @@ every specialist reads it.
   7. ranked source excerpts
 - **The Forge** (`CodingAgent.forge_invocation(retriever)`) adds retrieved Forge knowledge, which
   every in-process unit under the one called inherits.
+- **During a run, context shows the project as the run has changed it**, not as it was on disk when
+  the run started. That covers the builders, the self-checks, the test plan and every repair round:
+  - the file map lists the files the run created and leaves out the ones it deleted;
+  - assigned files and ranked source excerpts show the run's versions, and a file the run created
+    can be picked as related source;
+  - Forge knowledge hits on files the run changed are replaced by the current version, and hits on
+    files it deleted are dropped.
+
+  **Why:** in a test run, the Debugging Specialist's prompts showed excerpts of files as they were
+  before the build rewrote them, and it reported that the build looked "not applied". A repair loop
+  working from old context can't converge, whatever the model. A test drives a build and a failing
+  test run through the real pipeline, and checks that no later prompt shows a replaced version.
 
 ## Command line
 
