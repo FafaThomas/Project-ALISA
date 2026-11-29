@@ -182,6 +182,18 @@ class QuotaTracker:
         with self._lock:
             return dict(self._entry(self._load(), key))
 
+    def remember(self, key: str, **facts) -> None:
+        """Facts learned about a model, kept across runs (e.g. parameters it refuses), so a new
+        process doesn't relearn them with a failed request each time."""
+        with self._lock:
+            data = self._load()
+            data.setdefault(key, {}).setdefault("learned", {}).update(facts)
+            self._save(data)
+
+    def learned(self, key: str) -> dict:
+        with self._lock:
+            return dict((self._load().get(key) or {}).get("learned") or {})
+
 
 _TRACKER: QuotaTracker | None = None
 

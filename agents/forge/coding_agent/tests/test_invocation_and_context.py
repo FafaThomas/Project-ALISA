@@ -77,6 +77,19 @@ def test_markdown_context_includes_docs_memory_and_ranked_source(tmp_path):
     assert ".env" not in text
 
 
+def test_related_source_shows_this_runs_version_not_the_file_on_disk(tmp_path):
+    # A repair of main.py once saw invoice.py as it was before the run and reported the build "not applied".
+    provider = MarkdownContextProvider(_workspace(tmp_path))
+    changed = {"src/invoice.py": "def total_invoice(items):\n    return round(sum(items), 2)  # RUN VERSION\n"}
+    reader = lambda path: changed.get(path, provider.workspace.read_text(path))  # noqa: E731
+    text = provider.gather("fix the invoice total", get_role("debugging_specialist"), focus_files=["src/unrelated.py"],
+                           reader=reader).render(20000)
+    assert "Related source src/invoice.py" in text
+    assert "RUN VERSION" in text and "return sum(items)" not in text
+    on_disk = provider.gather("fix the invoice total", get_role("debugging_specialist")).render(20000)
+    assert "return sum(items)" in on_disk  # without a reader: the workspace as it is
+
+
 def test_markdown_context_shows_assigned_files_through_reader(tmp_path):
     provider = MarkdownContextProvider(_workspace(tmp_path))
     reader = lambda path: "PROPOSED CONTENT" if path == "src/invoice.py" else None  # noqa: E731

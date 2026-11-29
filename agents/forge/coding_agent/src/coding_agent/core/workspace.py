@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import asdict
@@ -26,6 +27,18 @@ def is_ignored_dir(name: str) -> bool:
     return name in IGNORED_DIRS or lower in BACKUP_DIR_NAMES or lower.endswith(BACKUP_DIR_SUFFIXES)
 
 
+# Installed packages, not the project's code. A virtual environment can have any name ("snake-game-venv"),
+# but it always has pyvenv.cfg at its root (PEP 405); a conda environment has conda-meta/. Reading one
+# as the project makes the files gate demand that requirements.txt lists pip's own imports, and its
+# thousands of files crowd the project's out of the file list.
+ENVIRONMENT_MARKERS = ("pyvenv.cfg", "conda-meta")
+PACKAGE_DIR_NAMES = frozenset({"site-packages", "dist-packages"})
+
+
+def is_environment_dir(path: Path) -> bool:
+    return path.name.lower() in PACKAGE_DIR_NAMES or any((path / marker).exists() for marker in ENVIRONMENT_MARKERS)
+
+
 SECRET_NAMES = frozenset({".env", "id_rsa", "id_ed25519", "credentials.json", "secrets.json"})
 SECRET_SUFFIXES = (".pem", ".key", ".pfx", ".p12")
 MAX_READ_BYTES = 400_000
@@ -33,6 +46,14 @@ MAX_READ_BYTES = 400_000
 
 class WorkspaceError(ValueError):
     """A path or write was rejected by the workspace guard."""
+
+
+def file_sha256(path: Path) -> str | None:
+    """SHA-256 of a file's bytes; None when there is no readable file."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 # Templates that document settings without holding real values.
@@ -109,7 +130,7 @@ class Workspace:
                 continue
             for entry in entries:
                 if entry.is_dir():
-                    if not is_ignored_dir(entry.name):
+                    if not is_ignored_dir(entry.name) and not is_environment_dir(entry):
                         stack.append(entry)
                 elif entry.is_file():
                     rel = PurePosixPath(entry.relative_to(self.root).as_posix())
@@ -164,6 +185,9 @@ class ChangeSet:
         self.workspace = workspace
         self._changes: dict[str, FileChange] = {}
         self._owners: dict[str, tuple[str, str]] = {}   # path -> (work item id, owner role)
+        # path -> hash of the file on disk when the team first changed it (None: no file yet). A proposal
+        # applied later refuses to overwrite files edited since then (see units.proposal_conflicts).
+        self._base: dict[str, str | None] = {}
 
     def claim(self, path: str, work_item_id: str, owner_role: str) -> None:
         """Record that ``path`` belongs to a work item. The first claim wins."""
@@ -199,8 +223,13 @@ class ChangeSet:
             # The label describes the effect on disk, however many times the file changed this run.
             on_disk = (self.workspace.root / change.path).is_file()
             change.action = "modify" if on_disk else "create"
+        self._base.setdefault(change.path, file_sha256(self.workspace.root / change.path))
         self._changes[change.path] = change
         return change
+
+    def base_hashes(self) -> dict[str, str | None]:
+        """For each changed path, the hash of the file on disk when the team first changed it."""
+        return {path: self._base.get(path) for path in self._changes}
 
     def current(self, path: str) -> str | None:
         """Content of a path as the team currently sees it."""

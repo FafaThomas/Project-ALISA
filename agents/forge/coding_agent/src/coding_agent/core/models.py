@@ -59,6 +59,22 @@ class InvocationContext:
 
 ApplyMode = Literal["propose", "apply"]
 
+# Chat turns an API caller may send with a run or a question.
+MAX_HISTORY_TURNS = 20
+MAX_TURN_CHARS = 4_000
+# Each repair round is a model call and another check; more than this and a stuck run loops for long.
+MAX_REPAIR_ROUNDS = 10
+
+
+def parse_history(value: Any) -> list[dict[str, str]]:
+    """Chat turns from an untrusted payload: the last MAX_HISTORY_TURNS, each cut to MAX_TURN_CHARS."""
+    value = value or []
+    if not isinstance(value, list) or not all(
+            isinstance(t, dict) and t.get("role") in ("user", "agent") and isinstance(t.get("text"), str)
+            for t in value):
+        raise ValueError("history must be a list of {role: 'user' | 'agent', text: string}")
+    return [{"role": t["role"], "text": t["text"][:MAX_TURN_CHARS]} for t in value[-MAX_HISTORY_TURNS:]]
+
 
 @dataclass
 class CodingRequest:
@@ -78,6 +94,12 @@ class CodingRequest:
     # Where the generated code must run, e.g. "Windows 11, Python 3.12". Empty: the
     # CODING_AGENT_TARGET_ENVIRONMENT setting, else the machine running the agent.
     target_environment: str = ""
+    # The chat before this task ({role: "user" | "agent", text}, oldest first), so "fix it" can be
+    # understood. Every specialist and the Director see its last turns; it is not recorded anywhere.
+    history: list[dict[str, str]] = field(default_factory=list)
+    # Rounds the Debugging Specialist gets to fix what the files gate or the test run found before the
+    # run fails (0 to MAX_REPAIR_ROUNDS). None: the agent's setting (2, or the CLI's --max-repairs).
+    max_repairs: int | None = None
 
     def __post_init__(self) -> None:
         if not self.task or not self.task.strip():
@@ -86,6 +108,10 @@ class CodingRequest:
             raise ValueError("workspace must not be empty")
         if self.mode not in ("propose", "apply"):
             raise ValueError("mode must be 'propose' or 'apply'")
+        if self.max_repairs is not None and (
+                isinstance(self.max_repairs, bool) or not isinstance(self.max_repairs, int)
+                or not 0 <= self.max_repairs <= MAX_REPAIR_ROUNDS):
+            raise ValueError(f"max_repairs must be an integer from 0 to {MAX_REPAIR_ROUNDS}")
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "CodingRequest":
@@ -94,7 +120,8 @@ class CodingRequest:
             raise ValueError("request body must be a JSON object")
         allowed = {
             "task", "workspace", "constraints", "acceptance_criteria", "mode",
-            "requested_roles", "max_team_size", "fix_review_findings", "target_environment",
+            "requested_roles", "max_team_size", "fix_review_findings", "target_environment", "history",
+            "max_repairs",
         }
         unknown = set(payload) - allowed
         if unknown:
@@ -119,6 +146,8 @@ class CodingRequest:
             max_team_size=max_team,
             fix_review_findings=bool(payload.get("fix_review_findings", False)),
             target_environment=str(payload.get("target_environment") or ""),
+            history=parse_history(payload.get("history")),
+            max_repairs=payload.get("max_repairs"),  # checked in __post_init__
         )
 
 
@@ -210,6 +239,25 @@ class RunReport:
         return asdict(self)
 
 
+@dataclass
+class Answer:
+    """A unit's reply to a question about the workspace (chat). Nothing is written, nothing remembered."""
+
+    role: str
+    answer: str
+    # Workspace files the answer refers to; only paths that exist are kept.
+    files: list[str] = field(default_factory=list)
+    error: str = ""
+    model: str = ""
+    model_source: str = ""
+    tokens: dict[str, int] = field(default_factory=dict)
+    # Things the caller should know, e.g. an open file that was not shared because it holds secrets.
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 # ------------------------------------------------------------ wire format
 # Units deployed as their own services exchange these objects as JSON.
 def work_item_from_dict(data: dict[str, Any]) -> WorkItem:
@@ -253,3 +301,33 @@ def role_output_from_dict(data: dict[str, Any]) -> RoleOutput:
 
 def request_to_dict(request: CodingRequest) -> dict[str, Any]:
     return asdict(request)
+
+
+def run_report_from_dict(data: dict[str, Any]) -> RunReport:
+    """A report read back from ``report.json``. File contents are not in that file; callers add them."""
+    verification = data.get("verification")
+    status = data.get("status")
+    return RunReport(
+        run_id=str(data.get("run_id", "")),
+        status=status if status in ("completed", "proposed", "failed") else "failed",
+        task=str(data.get("task", "")), workspace=str(data.get("workspace", "")),
+        invocation_source=str(data.get("invocation_source", "")),
+        context_strategy=str(data.get("context_strategy", "")),
+        team=[str(t) for t in data.get("team") or []],
+        unit_level=str(data.get("unit_level", "agent")), unit_id=str(data.get("unit_id", "coding_agent")),
+        team_rationale=str(data.get("team_rationale", "")),
+        outputs=[role_output_from_dict(o) for o in data.get("outputs") or []],
+        changes=[file_change_from_dict(c) for c in data.get("changes") or []],
+        verification=VerificationResult(
+            passed=bool(verification.get("passed")), checks=[str(c) for c in verification.get("checks") or []],
+            problems=[{str(k): str(v) for k, v in p.items()} for p in verification.get("problems") or []],
+        ) if isinstance(verification, dict) else None,
+        advisory_findings=[finding_from_dict(f) for f in data.get("advisory_findings") or []],
+        error=str(data.get("error", "")),
+        warnings=[str(w) for w in data.get("warnings") or []],
+        test_run=[t for t in data.get("test_run") or [] if isinstance(t, dict)],
+        artifacts_dir=str(data.get("artifacts_dir", "")),
+        notes=[str(n) for n in data.get("notes") or []],
+        constraints=[str(c) for c in data.get("constraints") or []],
+        acceptance_criteria=[str(c) for c in data.get("acceptance_criteria") or []],
+    )
