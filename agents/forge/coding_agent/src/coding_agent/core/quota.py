@@ -45,6 +45,66 @@ class QuotaExhaustedError(ProviderUnavailableError):
     """The local tracker refused a call to stay within the provider's quota."""
 
 
+class BudgetExhaustedError(QuotaExhaustedError):
+    """A call was refused because it could take spending past the provider's budget."""
+
+
+# ---------------------------------------------------------------- spending budget
+# A hard cap on what a paid provider may cost, e.g. for a test series:
+#
+#     OPENAI_BUDGET_USD=3.00
+#     OPENAI_BUDGET_NAME=config-3-api-powered      spend is kept per name; a new name starts at $0
+#     OPENAI_PRICE_GPT_6_2_ASTRA=8,0.40,40         USD per 1M tokens: input, cached input, output
+#
+# Before each request the client reserves the most it could cost (its input, plus the output cap it
+# sends, at full price) and the request is refused when that could cross the budget. Afterwards the
+# reservation is replaced by the real cost from the provider's usage figures. So spending can't pass
+# the budget, as long as the prices are right.
+
+
+@dataclass(frozen=True)
+class Prices:
+    """USD per 1M tokens."""
+    input: float
+    cached_input: float
+    output: float
+
+    def cost(self, prompt_tokens: int, cached_tokens: int, output_tokens: int) -> float:
+        cached = min(max(cached_tokens, 0), prompt_tokens)
+        return ((prompt_tokens - cached) * self.input + cached * self.cached_input
+                + output_tokens * self.output) / 1_000_000
+
+
+def prices_for(provider: str, model: str) -> Prices | None:
+    """``<PROVIDER>_PRICE_<MODEL>=input,cached input,output`` from the .env, or None when not set."""
+    load_local_env()
+    var = f"{provider.upper()}_PRICE_" + re.sub(r"[^A-Za-z0-9]+", "_", model).upper()
+    raw = env_value(var)
+    if not raw:
+        return None
+    try:
+        values = [float(p.strip()) for p in raw.split(",")]
+    except ValueError as exc:
+        raise ValueError(f"{var} must be 'input,cached_input,output' USD per 1M tokens, got {raw!r}") from exc
+    if len(values) != 3 or min(values) < 0:
+        raise ValueError(f"{var} must be three non-negative numbers: input,cached_input,output")
+    return Prices(*values)
+
+
+def budget_for(provider: str) -> tuple[str, float] | None:
+    """(tracker key, limit in USD) from ``<PROVIDER>_BUDGET_USD`` and ``<PROVIDER>_BUDGET_NAME``, or None."""
+    load_local_env()
+    raw = env_value(f"{provider.upper()}_BUDGET_USD")
+    if not raw:
+        return None
+    try:
+        limit = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{provider.upper()}_BUDGET_USD must be a number of US dollars, got {raw!r}") from exc
+    name = (env_value(f"{provider.upper()}_BUDGET_NAME") or "default").strip()
+    return f"budget:{provider}:{name}", limit
+
+
 @dataclass(frozen=True)
 class QuotaLimits:
     rpm: int = 0
@@ -101,6 +161,7 @@ class QuotaTracker:
         self.clock = clock
         self.sleep = sleep
         self._minute: dict[str, deque[tuple[float, int]]] = {}
+        self._reserved: dict[str, float] = {}  # budget key -> USD held for requests in flight
         self._lock = threading.Lock()
 
     # ------------------------------------------------------------ storage
@@ -193,6 +254,38 @@ class QuotaTracker:
     def learned(self, key: str) -> dict:
         with self._lock:
             return dict((self._load().get(key) or {}).get("learned") or {})
+
+    # -------------------------------------------------------------- budget
+    def reserve(self, key: str, limit: float, amount: float, what: str) -> None:
+        """Hold ``amount`` USD for a request, or raise BudgetExhaustedError if it could cross ``limit``."""
+        with self._lock:
+            data = self._load()
+            entry = data.setdefault(key, {"spent": 0.0, "calls": 0})
+            entry["limit"] = limit
+            spent = float(entry.get("spent", 0.0))
+            held = self._reserved.get(key, 0.0)
+            if spent + held + amount > limit + 1e-9:
+                raise BudgetExhaustedError(
+                    f"{key.removeprefix('budget:')}: ${spent:.4f} of the ${limit:.2f} budget is spent, and {what} "
+                    f"could cost up to ${amount:.4f}. Raise the budget or start a new one (*_BUDGET_NAME).")
+            self._reserved[key] = held + amount
+            self._save(data)
+
+    def settle(self, key: str, reserved: float, actual: float) -> None:
+        """Release a request's reservation and record what it really cost."""
+        with self._lock:
+            self._reserved[key] = max(0.0, self._reserved.get(key, 0.0) - reserved)
+            data = self._load()
+            entry = data.setdefault(key, {"spent": 0.0, "calls": 0})
+            if actual > 0:
+                entry["spent"] = round(float(entry.get("spent", 0.0)) + actual, 6)
+                entry["calls"] = int(entry.get("calls", 0)) + 1
+            self._save(data)
+
+    def budgets(self) -> dict[str, dict]:
+        """Every budget recorded in the usage file, by key."""
+        with self._lock:
+            return {k: dict(v) for k, v in self._load().items() if k.startswith("budget:")}
 
 
 _TRACKER: QuotaTracker | None = None

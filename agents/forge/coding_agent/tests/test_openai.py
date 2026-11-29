@@ -216,6 +216,147 @@ def test_openai_down_tries_gemini_then_the_local_model(monkeypatch):
     assert hosted_fallback_model("openai") is None
 
 
+# ---------------------------------------------------------------- spending budget (OPENAI_BUDGET_USD)
+def budget_client(monkeypatch, budget="0.05", name="test", output_cap="1000", price="8,0.40,40"):
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv("OPENAI_BUDGET_USD", budget)
+    monkeypatch.setenv("OPENAI_BUDGET_NAME", name)
+    if output_cap:
+        monkeypatch.setenv("OPENAI_MAX_OUTPUT_TOKENS", output_cap)
+    if price:
+        monkeypatch.setenv("OPENAI_PRICE_BIG_MODEL", price)
+    c = OpenAICompatClient("big-model", timeout=5)
+    c.sent, c.replies, c.sleeps = [], [], []
+    c.sleep = c.sleeps.append
+
+    def fake_post(payload):
+        c.sent.append(payload)
+        item = c.replies.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    c._post = fake_post
+    return c
+
+
+def usage_reply(prompt=100, cached=0, output=500):
+    return {"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": output, "total_tokens": prompt + output,
+                      "prompt_tokens_details": {"cached_tokens": cached}}}
+
+
+def spent(name="test"):
+    return tracker().budgets().get(f"budget:openai:{name}", {}).get("spent", 0.0)
+
+
+def test_spending_stops_before_the_budget_is_crossed(monkeypatch):
+    from coding_agent.core.quota import BudgetExhaustedError
+    client = budget_client(monkeypatch)  # $0.05; each request may cost up to ~$0.041 (1,000 output tokens at $40/1M)
+    client.replies.append(usage_reply(prompt=100, output=500))
+    assert client.generate_json("s", "p") == {"ok": True}
+    assert client.sent[0]["max_completion_tokens"] == 1000  # the cap that makes the cost bounded
+    assert spent() == pytest.approx((100 * 8 + 500 * 40) / 1e6)  # the real cost, not the reservation
+    with pytest.raises(BudgetExhaustedError, match=r"of the \$0.05 budget is spent"):
+        client.generate_json("s", "p")  # $0.0208 spent + up to $0.041 would cross $0.05
+    assert len(client.sent) == 1  # the refused request was never sent
+
+
+def test_without_an_output_cap_setting_a_budget_still_caps_each_request(monkeypatch):
+    client = budget_client(monkeypatch, budget="3", output_cap="")
+    assert client._payload("s", "p", None, None)["max_completion_tokens"] == openai_compat.BUDGET_MAX_OUTPUT_TOKENS
+
+
+def test_cached_input_is_charged_at_its_own_price(monkeypatch):
+    client = budget_client(monkeypatch, budget="3")
+    client.replies.append(usage_reply(prompt=1000, cached=800, output=100))
+    client.generate_json("s", "p")
+    assert client.last_cost == pytest.approx((200 * 8 + 800 * 0.40 + 100 * 40) / 1e6)
+    assert spent() == pytest.approx(client.last_cost)
+
+
+def test_a_budget_refuses_what_it_cannot_price_or_bound(monkeypatch):
+    from coding_agent.core.quota import BudgetExhaustedError
+    unpriced = budget_client(monkeypatch, budget="3", price="")
+    with pytest.raises(BudgetExhaustedError, match="OPENAI_PRICE_BIG_MODEL"):
+        unpriced.generate_json("s", "p")
+    uncapped = budget_client(monkeypatch, budget="3")
+    uncapped.dropped.add("max_completion_tokens")  # a server that refused the output cap
+    with pytest.raises(BudgetExhaustedError, match="could cost up to"):
+        uncapped.generate_json("s", "p")  # 128,000 tokens at $40/1M can't fit in $3
+    assert unpriced.sent == [] and uncapped.sent == []
+
+
+def test_error_responses_cost_nothing_but_timeouts_count_in_full(monkeypatch):
+    client = budget_client(monkeypatch, budget="3")
+    client.replies += [http_error(400, {"message": "context too long"}), http_error(503), http_error(503),
+                       http_error(503)]
+    with pytest.raises(LLMError):
+        client.generate_json("s", "p")
+    with pytest.raises(ProviderUnavailableError):
+        client.generate_json("s", "p")
+    assert spent() == 0.0  # error responses aren't billed
+    client.replies += [TimeoutError("read timed out")] * 3
+    with pytest.raises(ProviderUnavailableError):
+        client.generate_json("s", "p")
+    held = client.last_cost
+    assert held > 0 and spent() == pytest.approx(3 * held)  # each may have been processed: the most it could cost
+
+
+def test_spending_survives_a_restart_and_a_new_name_starts_at_zero(monkeypatch):
+    first = budget_client(monkeypatch, budget="3", name="config-3")
+    first.replies.append(usage_reply(prompt=100, output=500))
+    first.generate_json("s", "p")
+    later = budget_client(monkeypatch, budget="3", name="config-3")  # e.g. after the service restarted
+    later.replies.append(usage_reply(prompt=100, output=500))
+    later.generate_json("s", "p")
+    assert spent("config-3") == pytest.approx(2 * (100 * 8 + 500 * 40) / 1e6)
+    assert spent("config-2") == 0.0
+
+
+def test_the_budget_command_shows_what_is_spent(monkeypatch, capsys):
+    from coding_agent.cli import main
+    client = budget_client(monkeypatch, budget="3", name="config-3")
+    client.replies.append(usage_reply(prompt=100, output=500))
+    client.generate_json("s", "p")
+    assert main(["budget"]) == 0
+    assert "openai:config-3: $0.0208 of $3.00 spent, $2.9792 left over 1 request(s) (active)" in capsys.readouterr().out
+
+
+def test_with_fallback_off_a_hosted_model_that_cannot_answer_fails_the_call(monkeypatch, tmp_path):
+    monkeypatch.setenv("FORGE_CODING_AGENT_FALLBACK", "off")
+    monkeypatch.setenv("FORGE_CODING_AGENT_CODING_MODEL", "local-coder")
+    local = ScriptedLLM({}, model="local-coder")
+    client = budget_client(monkeypatch, budget="0.0001")  # too small for any request
+
+    def factory(model):
+        return client if model.startswith("openai:") else local
+
+    routed, source = ModelRouter(client_factory=factory).resolve("coding", "openai:big-model", "unit")
+    assert routed.primary is client and source.endswith("(fallback off)")
+    assert routed.model == "openai:big-model"  # the report still says which provider it was
+    monkeypatch.setenv("FORGE_CODING_AGENT_DEVELOPMENT_PYTHON_DEVELOPER_MODEL", "openai:big-model")
+    report = CodingAgent(ModelRouter(client_factory=factory)).unit("python_developer").run(
+        CodingRequest(task="calc", workspace=str(tmp_path)), UI)
+    assert report.status == "failed" and "budget" in report.outputs[0].error
+    assert report.outputs[0].model == "openai:big-model"
+    assert local.calls == []  # nothing went to the local model
+
+
+def test_with_fallback_off_the_report_keeps_the_provider_and_the_tokens(monkeypatch, tmp_path):
+    monkeypatch.setenv("FORGE_CODING_AGENT_FALLBACK", "off")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv("FORGE_CODING_AGENT_DEVELOPMENT_PYTHON_DEVELOPER_MODEL", "openai:big-model")
+    files = {"summary": "ok", "files": [{"path": "c.py", "action": "create", "content": CALC}]}
+    monkeypatch.setattr(openai_compat.OpenAICompatClient, "_post", lambda self, payload: reply(files))
+    report = CodingAgent(ModelRouter()).unit("python_developer").run(
+        CodingRequest(task="calc", workspace=str(tmp_path)), UI)
+    output = report.outputs[0]
+    assert report.status == "completed", report.error
+    assert output.model == "openai:big-model" and output.model_source.endswith("(fallback off)")
+    assert output.tokens["total"] == 120
+
+
 def test_rate_limit_durations():
     assert [_duration(t) for t in ("20", "1.5s", "6m0s", "250ms", "1h2m", "", "soon")] == [
         20.0, 1.5, 360.0, 0.25, 3720.0, None, None]

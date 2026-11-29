@@ -251,6 +251,40 @@ FORGE_CODING_AGENT_QUALITY_QA_LEAD_MODEL=openai:@general
   model's limit), and `OPENAI_QUOTA_<MODEL>` limits like Gemini's.
 - **A local server needs no key:** with `OPENAI_API_BASE` set to another
   address, calls go out without one.
+- **A hard spending budget:** `OPENAI_BUDGET_USD` caps what OpenAI calls may cost. Spending
+  can't go past it, as long as the prices you give are right.
+
+  ```ini
+  OPENAI_BUDGET_USD=3.00
+  OPENAI_BUDGET_NAME=config-3-api-powered     # spending is kept per name; a new name starts at $0
+  OPENAI_PRICE_GPT_6_2_ASTRA=8,0.40,40        # USD per 1M tokens: input, cached input, output
+  OPENAI_PRICE_GPT_6_2_SOL=2,0.10,10
+  ```
+
+  - **Before each request,** the agent sets aside the most it could cost: its input, plus the
+    output cap it sends (`OPENAI_MAX_OUTPUT_TOKENS`, 16,000 by default when a budget is set,
+    reasoning tokens included), all at full price. If that could cross the budget, the request
+    isn't sent.
+  - **After the request,** the set-aside amount is replaced by the real cost from OpenAI's usage
+    figures, with cached input at its own price.
+  - **An error response** isn't billed, so it costs nothing. **A timeout** may still have been
+    processed, so it's counted at the most it could have cost.
+  - **Refused outright:** a model with no price set, or a server that refuses the output cap. With
+    either, the cost can't be bounded.
+  - **Survives restarts:** spending is saved with the usage counts, so it carries over between runs
+    and service restarts.
+  - **`coding-agent budget`** shows what has been spent and what's left.
+  - **The margin:** near the end of the budget, a large request can be refused even though its real
+    cost would have fit. For a full-size prompt that's up to about $0.74 on `gpt-6.2-astra` and $0.18
+    on `gpt-6.2-sol`. That margin is what makes the cap hard.
+- **Fallback off:** `FORGE_CODING_AGENT_FALLBACK=off` makes a hosted model that can't answer fail
+  the call. Normally such a call goes to the fallback model and then the local one. Turn it off:
+  - **for a controlled comparison**, where an answer from another model would mix configurations;
+  - **with a budget**, so that reaching it stops the work instead of quietly continuing it
+    elsewhere.
+
+  The model source in the report then ends with "(fallback off)". The Director's team choice still
+  falls back to the rule-based team if its call fails.
 - **Privacy:** like Gemini, anything these units see, including project code,
   is sent to the provider.
 
@@ -775,6 +809,7 @@ coding-agent run D:\work\app "<task>" --unit security  # any unit by path or id
 coding-agent team D:\work\app "<task>"                 # preview the agent's team (no model)
 coding-agent check D:\work\app [--facts]               # open issues read from the code (no model, writes nothing)
 coding-agent fix D:\work\app [--yes]                   # apply the tools' fixes to the whole project, after approval
+coding-agent budget                                    # spending against OPENAI_BUDGET_USD (no model)
 coding-agent serve --allow-root D:\work --unit postgres_developer --port 8801
 ```
 
@@ -806,7 +841,9 @@ coding-agent serve --allow-root D:\work --unit postgres_developer --port 8801
 | `GEMINI_USAGE_FILE` | where per-day Gemini usage is saved (default `~/.alisa/forge/gemini_usage.json`) |
 | `OPENAI_API_KEY`, `OPENAI_API_BASE` | OpenAI-compatible access (only needed when a unit uses `openai:`); the base defaults to `https://api.openai.com/v1` |
 | `FORGE_OPENAI_<NAME>_MODEL`, `FORGE_OPENAI_FALLBACK_MODEL` | named models, used as `openai:@<name>`; the hosted fallback, which may be another provider's (`gemini:@general`) |
-| `OPENAI_TIMEOUT`, `OPENAI_RETRIES`, `OPENAI_REASONING_EFFORT`, `OPENAI_MAX_OUTPUT_TOKENS`, `OPENAI_QUOTA_<MODEL>` | request timeout (default 300 s), retries (default 2), `reasoning_effort` to send, output cap, `rpm,tpm,rpd` limits |
+| `OPENAI_TIMEOUT`, `OPENAI_RETRIES`, `OPENAI_REASONING_EFFORT`, `OPENAI_MAX_OUTPUT_TOKENS`, `OPENAI_QUOTA_<MODEL>` | request timeout (default 300 s), retries (default 2), `reasoning_effort` to send, output cap (16,000 when a budget is set), `rpm,tpm,rpd` limits |
+| `OPENAI_BUDGET_USD`, `OPENAI_BUDGET_NAME`, `OPENAI_PRICE_<MODEL>` | hard spending cap in USD, the name its spending is kept under (default `default`), and each model's `input,cached_input,output` price per 1M tokens |
+| `FORGE_CODING_AGENT_FALLBACK` | `off`: a hosted model that can't answer fails the call, with no fallback to another model (default `on`) |
 | `CODING_AGENT_API_TOKEN` | bearer token for services and for calls to remote units |
 | `CODING_AGENT_REMOTE_TIMEOUT` | seconds to wait for a remote unit (default 3600) |
 
