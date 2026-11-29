@@ -357,6 +357,70 @@ def test_with_fallback_off_the_report_keeps_the_provider_and_the_tokens(monkeypa
     assert output.tokens["total"] == 120
 
 
+# ---------------------------------------------------------------- more OpenAI-compatible servers (hybrid setups)
+def test_a_compatible_provider_is_a_prefix_with_its_own_settings(monkeypatch):
+    from coding_agent.core.llm import compatible_providers
+    assert split_provider("colibri:qwen36-35b") == ("ollama", "colibri:qwen36-35b")  # undeclared: an Ollama name
+    monkeypatch.setenv("FORGE_OPENAI_COMPATIBLE_PROVIDERS", "colibri, LMStudio, openai, bad name")
+    assert compatible_providers() == ("colibri", "lmstudio")  # built-in and malformed names are ignored
+    assert split_provider("colibri:qwen36-35b") == ("colibri", "qwen36-35b")
+    monkeypatch.setenv("COLIBRI_API_BASE", "http://127.0.0.1:8000/v1/")
+    monkeypatch.setenv("COLIBRI_TIMEOUT", "3600")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    client = default_client_factory("colibri:qwen36-35b")
+    assert isinstance(client, OpenAICompatClient)
+    assert (client.label, client.base_url, client.timeout, client.api_key) == (
+        "colibri:qwen36-35b", "http://127.0.0.1:8000/v1", 3600.0, "")  # OpenAI's key never goes to it
+    monkeypatch.setenv("FORGE_COLIBRI_LOCAL_MODEL", "qwen36-35b")
+    assert resolve_alias("colibri:@local") == ("colibri:qwen36-35b", ".env FORGE_COLIBRI_LOCAL_MODEL")
+
+
+def test_a_compatible_provider_needs_its_address(monkeypatch):
+    monkeypatch.setenv("FORGE_OPENAI_COMPATIBLE_PROVIDERS", "colibri")
+    with pytest.raises(ProviderUnavailableError, match="COLIBRI_API_BASE is not set"):
+        default_client_factory("colibri:qwen36-35b").generate_json("s", "p")
+
+
+def test_a_hybrid_setup_sends_each_unit_to_its_own_server(monkeypatch, tmp_path):
+    """OpenAI for the planning roles, a local OpenAI-compatible server (Colibri) for the developers."""
+    monkeypatch.setenv("FORGE_CODING_AGENT_FALLBACK", "off")
+    monkeypatch.setenv("FORGE_OPENAI_COMPATIBLE_PROVIDERS", "colibri")
+    monkeypatch.setenv("COLIBRI_API_BASE", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setenv("FORGE_CODING_AGENT_DEVELOPMENT_MODEL", "colibri:qwen36-35b")
+    seen = []
+    files = {"summary": "ok", "files": [{"path": "c.py", "action": "create", "content": CALC}]}
+
+    def fake_post(self, payload):
+        seen.append((self.base_url, payload["model"], self.api_key))
+        return reply(files)
+
+    monkeypatch.setattr(openai_compat.OpenAICompatClient, "_post", fake_post)
+    report = CodingAgent(ModelRouter()).unit("python_developer").run(
+        CodingRequest(task="calc", workspace=str(tmp_path)), UI)
+    assert report.status == "completed", report.error
+    assert report.outputs[0].model == "colibri:qwen36-35b"
+    assert seen[0] == ("http://127.0.0.1:8000/v1", "qwen36-35b", "")  # the local server, with its own model id
+    planner, _ = ModelRouter().resolve("planning", "openai:planner-model", "unit")
+    planner.generate_json("You are the Tech Lead on ALISA Forge", "p")
+    assert seen[-1] == ("https://api.openai.com/v1", "planner-model", "openai-key")
+
+
+def test_budgets_learned_settings_and_schema_mode_are_per_provider(monkeypatch):
+    monkeypatch.setenv("FORGE_OPENAI_COMPATIBLE_PROVIDERS", "colibri")
+    monkeypatch.setenv("COLIBRI_API_BASE", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    monkeypatch.setenv("OPENAI_BUDGET_USD", "3")
+    monkeypatch.setenv("OPENAI_PRICE_SAME_NAME", "8,0.40,40")
+    local, remote = OpenAICompatClient("same-name", provider="colibri"), OpenAICompatClient("same-name")
+    assert local.budget is None and remote.budget is not None  # the OpenAI budget doesn't cover a local server
+    assert local.max_output_tokens is None and local.quota_key != remote.quota_key
+    monkeypatch.setenv("COLIBRI_SCHEMA_MODE", "text")  # for a server that ignores response_format silently
+    payload = OpenAICompatClient("same-name", provider="colibri")._payload("SYS", "p", FILES_SCHEMA, None)
+    assert "response_format" not in payload and "JSON Schema" in payload["messages"][0]["content"]
+    assert OpenAICompatClient("same-name")._payload("SYS", "p", FILES_SCHEMA, None)["response_format"]["type"] == "json_schema"
+
+
 def test_rate_limit_durations():
     assert [_duration(t) for t in ("20", "1.5s", "6m0s", "250ms", "1h2m", "", "soon")] == [
         20.0, 1.5, 360.0, 0.25, 3720.0, None, None]

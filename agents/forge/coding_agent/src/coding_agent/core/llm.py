@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
@@ -73,12 +74,35 @@ class RateLimitError(ProviderUnavailableError):
 
 
 REMOTE_PREFIXES = ("gemini:", "openai:")
+_BUILT_IN_PROVIDERS = ("gemini", "openai", "ollama")
+
+
+def compatible_providers() -> tuple[str, ...]:
+    """More OpenAI-compatible servers, named in ``FORGE_OPENAI_COMPATIBLE_PROVIDERS`` (e.g. ``colibri``).
+
+    Each name becomes a model prefix (``colibri:<model>``) served by the OpenAI-compatible client with
+    its own settings: ``COLIBRI_API_BASE`` (required), ``COLIBRI_API_KEY``, ``COLIBRI_TIMEOUT`` and the
+    rest, like ``OPENAI_*``. So a hybrid setup can send some units to OpenAI and others to a local
+    server such as Colibri or LM Studio at the same time.
+    """
+    load_local_env()
+    names: list[str] = []
+    for raw in (env_value("FORGE_OPENAI_COMPATIBLE_PROVIDERS") or "").split(","):
+        name = raw.strip().lower()
+        if re.fullmatch(r"[a-z][a-z0-9_]*", name) and name not in _BUILT_IN_PROVIDERS and name not in names:
+            names.append(name)
+    return tuple(names)
+
+
+def remote_prefixes() -> tuple[str, ...]:
+    """Model prefixes served by something other than Ollama: Gemini, OpenAI, and the compatible providers."""
+    return REMOTE_PREFIXES + tuple(f"{name}:" for name in compatible_providers())
 
 
 def split_provider(model: str) -> tuple[str, str]:
-    """('gemini', 'gemini-2.5-flash') for 'gemini:gemini-2.5-flash', ('openai', name) for 'openai:<name>';
-    ('ollama', model) otherwise."""
-    for prefix in REMOTE_PREFIXES + ("ollama:",):
+    """('gemini', 'gemini-2.5-flash') for 'gemini:gemini-2.5-flash', ('openai', name) for 'openai:<name>',
+    ('colibri', name) for 'colibri:<name>' when colibri is a compatible provider; ('ollama', model) otherwise."""
+    for prefix in remote_prefixes() + ("ollama:",):
         if model.startswith(prefix):
             return prefix[:-1], model[len(prefix):]
     return "ollama", model
@@ -108,7 +132,7 @@ def hosted_fallback_model(provider: str) -> str | None:
     value = env_value(f"FORGE_{provider.upper()}_FALLBACK_MODEL")
     if not value:
         return None
-    if not value.startswith(REMOTE_PREFIXES + ("ollama:",)):
+    if not value.startswith(remote_prefixes() + ("ollama:",)):
         value = f"{provider}:{value}"
     try:
         resolved, _ = resolve_alias(value)
@@ -133,10 +157,10 @@ def default_client_factory(model: str) -> "LLMClient":
         from .gemini import GeminiClient
 
         return GeminiClient(name)
-    if provider == "openai":
+    if provider == "openai" or provider in compatible_providers():
         from .openai_compat import OpenAICompatClient
 
-        return OpenAICompatClient(name)
+        return OpenAICompatClient(name, provider=provider)
     return OllamaClient(name)
 
 

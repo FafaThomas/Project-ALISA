@@ -251,6 +251,24 @@ FORGE_CODING_AGENT_QUALITY_QA_LEAD_MODEL=openai:@general
   model's limit), and `OPENAI_QUOTA_<MODEL>` limits like Gemini's.
 - **A local server needs no key:** with `OPENAI_API_BASE` set to another
   address, calls go out without one.
+- **OpenAI and a local server together:** for a hybrid setup, name the other server in
+  `FORGE_OPENAI_COMPATIBLE_PROVIDERS`. Its name becomes a model prefix with its own settings, so some
+  units can use OpenAI while others use, for example, [Colibri](https://github.com/JustVugg/colibri)
+  (`coli serve`) or LM Studio:
+
+  ```ini
+  FORGE_OPENAI_COMPATIBLE_PROVIDERS=colibri
+  COLIBRI_API_BASE=http://127.0.0.1:8000/v1    # required: such a provider has no default address
+  COLIBRI_TIMEOUT=3600                         # local inference of large models is slow
+  FORGE_COLIBRI_LOCAL_MODEL=qwen36-35b         # the server's model id (coli serve --model-id)
+  FORGE_CODING_AGENT_DEVELOPMENT_MODEL=colibri:@local
+  ```
+
+  - **Every `OPENAI_*` setting** has a `COLIBRI_*` counterpart: key, timeout, retries, output cap,
+    quota, budget and prices. OpenAI's key, budget and learned settings never apply to it.
+  - **A server that ignores `response_format`** without returning an error never teaches the client
+    to change. For such a server, `COLIBRI_SCHEMA_MODE=text` or `json_object` writes the reply's JSON
+    Schema into the prompt instead.
 - **A hard spending budget:** `OPENAI_BUDGET_USD` caps what OpenAI calls may cost. Spending
   can't go past it, as long as the prices you give are right.
 

@@ -7,6 +7,16 @@ Works with OpenAI and with any server that speaks its Chat Completions API: poin
 ``OPENAI_API_BASE`` at OpenRouter (https://openrouter.ai/api/v1), DeepSeek, Groq, or a
 local LM Studio or vLLM server.
 
+To use OpenAI *and* another such server in one setup (API models for some units, a local server
+for others), name the other server in ``FORGE_OPENAI_COMPATIBLE_PROVIDERS``:
+
+    FORGE_OPENAI_COMPATIBLE_PROVIDERS=colibri
+    COLIBRI_API_BASE=http://127.0.0.1:8000/v1
+    FORGE_CODING_AGENT_DEVELOPMENT_MODEL=colibri:qwen36-35b
+
+It then reads every setting below with its own prefix (``COLIBRI_TIMEOUT``, ``COLIBRI_API_KEY``,
+``COLIBRI_BUDGET_USD`` ...). Its address has no default.
+
 Environment:
 
 - ``OPENAI_API_KEY``            the key; servers that need none (local ones) work without it
@@ -16,6 +26,8 @@ Environment:
 - ``OPENAI_REASONING_EFFORT``   optional, e.g. ``low``/``medium``/``high``; sent as reasoning_effort
 - ``OPENAI_MAX_OUTPUT_TOKENS``  optional output cap; unset leaves the model's own limit
 - ``OPENAI_QUOTA_<MODEL>``      optional rpm,tpm,rpd limits for quota-aware routing (core/quota.py)
+- ``OPENAI_SCHEMA_MODE``        optional: ``json_object`` or ``text`` puts the reply's JSON Schema in the
+                                prompt, for servers that ignore ``response_format`` without an error
 
 Replies follow the agent's JSON Schema through ``response_format`` (json_schema, not strict:
 strict mode needs every field required, and the agent's schemas have optional ones). Models
@@ -73,25 +85,33 @@ def _duration(text: str) -> float | None:
 
 
 class OpenAICompatClient:
-    def __init__(self, model: str, *, api_key: str | None = None, base_url: str | None = None,
-                 timeout: float | None = None) -> None:
+    """One model on an OpenAI-compatible server. ``provider`` names the server and the prefix of its
+    settings: ``openai`` reads ``OPENAI_*``; a compatible provider named in
+    ``FORGE_OPENAI_COMPATIBLE_PROVIDERS`` (``colibri``) reads ``COLIBRI_*`` and has no default address."""
+
+    def __init__(self, model: str, *, provider: str = "openai", api_key: str | None = None,
+                 base_url: str | None = None, timeout: float | None = None) -> None:
         load_local_env()
         self.model = model
-        self.api_key = api_key or env_value("OPENAI_API_KEY") or ""
-        self.base_url = (base_url or env_value("OPENAI_API_BASE") or DEFAULT_BASE).rstrip("/")
-        self.timeout = float(timeout or _positive_env("OPENAI_TIMEOUT", DEFAULT_TIMEOUT, float))
-        retries = env_value("OPENAI_RETRIES")
+        self.provider = provider
+        self.env = provider.upper()  # settings prefix: OPENAI_API_BASE, COLIBRI_API_BASE, ...
+        self.label = f"{provider}:{model}"
+        self.api_key = api_key or env_value(f"{self.env}_API_KEY") or ""
+        default_base = DEFAULT_BASE if provider == "openai" else ""
+        self.base_url = (base_url or env_value(f"{self.env}_API_BASE") or default_base).rstrip("/")
+        self.timeout = float(timeout or _positive_env(f"{self.env}_TIMEOUT", DEFAULT_TIMEOUT, float))
+        retries = env_value(f"{self.env}_RETRIES")
         self.retries = int(retries) if retries and retries.isdigit() else 2
-        self.reasoning_effort = (env_value("OPENAI_REASONING_EFFORT") or "").strip()
-        cap = env_value("OPENAI_MAX_OUTPUT_TOKENS")
+        self.reasoning_effort = (env_value(f"{self.env}_REASONING_EFFORT") or "").strip()
+        cap = env_value(f"{self.env}_MAX_OUTPUT_TOKENS")
         self.max_output_tokens = int(cap) if cap and cap.isdigit() and int(cap) > 0 else None
         self.sleep = time.sleep
-        self.quota_key = f"openai:{self.model}"
+        self.quota_key = self.label
         self.last_usage: dict[str, int] = {}
         self.last_cost = 0.0  # USD, when prices are set
-        # A hard spending cap (OPENAI_BUDGET_USD): every request's output must be capped to price it.
-        self.budget = budget_for("openai")
-        self.prices = prices_for("openai", self.model)
+        # A hard spending cap (<PROVIDER>_BUDGET_USD): every request's output must be capped to price it.
+        self.budget = budget_for(provider)
+        self.prices = prices_for(provider, self.model)
         if self.budget and self.max_output_tokens is None:
             self.max_output_tokens = BUDGET_MAX_OUTPUT_TOKENS
         # What earlier processes learned about this model on this server (no 400 to relearn it).
@@ -99,6 +119,11 @@ class OpenAICompatClient:
         same_server = learned.get("base") == self.base_url
         self.schema_mode = (learned.get("schema_mode") if same_server else None) or "json_schema"  # then json_object, text
         self.dropped: set[str] = set(learned.get("dropped") or []) if same_server else set()
+        # A server that ignores response_format without an error (so nothing teaches the client) can be
+        # set to put the schema in the prompt instead: <PROVIDER>_SCHEMA_MODE=json_object or text.
+        forced = (env_value(f"{self.env}_SCHEMA_MODE") or "").strip().lower()
+        if forced in ("json_schema", "json_object", "text"):
+            self.schema_mode = forced
 
     def unload(self) -> bool:
         return True  # nothing held locally
@@ -144,14 +169,14 @@ class OpenAICompatClient:
         for name in DROPPABLE:
             if name in payload and (param == name or name in message):
                 self.dropped.add(name)
-                LOGGER.info("openai:%s does not accept %s; sending without it", self.model, name)
+                LOGGER.info("%s does not accept %s; sending without it", self.label, name)
                 adapted = True
                 break
         if not adapted and "response_format" in payload and (
                 param.startswith("response_format") or "response_format" in message
                 or "json_schema" in message or "json_object" in message):
             self.schema_mode = "json_object" if self.schema_mode == "json_schema" else "text"
-            LOGGER.info("openai:%s: structured output not supported as sent; using %s", self.model, self.schema_mode)
+            LOGGER.info("%s: structured output not supported as sent; using %s", self.label, self.schema_mode)
             adapted = True
         if adapted:
             tracker().remember(self.quota_key, base=self.base_url, dropped=sorted(self.dropped),
@@ -165,12 +190,16 @@ class OpenAICompatClient:
     ) -> dict[str, Any]:
         if not prompt.strip():
             raise ValueError("prompt must not be empty")
+        if not self.base_url:
+            raise ProviderUnavailableError(
+                f"{self.env}_API_BASE is not set (needed for {self.label}): add the server's address to the "
+                "ALISA .env, e.g. http://127.0.0.1:8000/v1")
         if not self.api_key and self.base_url == DEFAULT_BASE:
             raise ProviderUnavailableError(
-                f"OPENAI_API_KEY is not set (needed for openai:{self.model}); add it to the ALISA .env")
+                f"{self.env}_API_KEY is not set (needed for {self.label}); add it to the ALISA .env")
         self.last_usage, self.last_cost = {}, 0.0
         estimated = (len(system) + len(prompt)) // 4 + 1024
-        tracker().before_call(self.quota_key, limits_for("openai", self.model), estimated)
+        tracker().before_call(self.quota_key, limits_for(self.provider, self.model), estimated)
         started = time.monotonic()
         data = self._send(lambda: self._payload(system, prompt, schema, temperature), started)
         usage = data.get("usage") or {}
@@ -185,17 +214,17 @@ class OpenAICompatClient:
 
         choices = data.get("choices") or []
         if not choices:
-            raise LLMError(f"openai:{self.model} returned no choices")
+            raise LLMError(f"{self.label} returned no choices")
         message = choices[0].get("message") or {}
         if message.get("refusal"):
-            raise LLMError(f"openai:{self.model} refused: {str(message['refusal'])[:200]}")
+            raise LLMError(f"{self.label} refused: {str(message['refusal'])[:200]}")
         text = message.get("content") or ""
         if choices[0].get("finish_reason") == "length":
-            raise OutputLimitError(f"openai:{self.model} hit its output limit before the JSON finished")
+            raise OutputLimitError(f"{self.label} hit its output limit before the JSON finished")
         if not text.strip():
-            raise LLMError(f"openai:{self.model} returned an empty answer ({choices[0].get('finish_reason')})")
-        LOGGER.info("openai:%s finished in %.1fs (prompt_chars=%d, response_chars=%d)",
-                    self.model, time.monotonic() - started, len(prompt), len(text))
+            raise LLMError(f"{self.label} returned an empty answer ({choices[0].get('finish_reason')})")
+        LOGGER.info("%s finished in %.1fs (prompt_chars=%d, response_chars=%d)",
+                    self.label, time.monotonic() - started, len(prompt), len(text))
         return parse_json_object(text)
 
     def _send(self, build, started: float) -> dict[str, Any]:
@@ -224,12 +253,12 @@ class OpenAICompatClient:
                         self.sleep(wait)
                         attempt += 1
                         continue
-                    raise RateLimitError(f"openai:{self.model} rate limited: {detail}") from exc
+                    raise RateLimitError(f"{self.label} rate limited: {detail}") from exc
                 if exc.code in (401, 403, 404):
                     # A rejected key or a model this key can't use: the unit's local model answers instead.
-                    raise ProviderUnavailableError(f"openai:{self.model} returned HTTP {exc.code}: {detail}") from exc
+                    raise ProviderUnavailableError(f"{self.label} returned HTTP {exc.code}: {detail}") from exc
                 if exc.code < 500:
-                    raise LLMError(f"openai:{self.model} returned HTTP {exc.code}: {detail}") from exc
+                    raise LLMError(f"{self.label} returned HTTP {exc.code}: {detail}") from exc
                 problem = f"HTTP {exc.code} {detail}"
             except (URLError, TimeoutError, OSError) as exc:
                 self._settle(held, held)  # it may have been processed and billed: count the most it could cost
@@ -242,10 +271,10 @@ class OpenAICompatClient:
                 return data
             if attempt >= self.retries:
                 raise ProviderUnavailableError(
-                    f"openai:{self.model} unavailable after {attempt + 1} attempt(s) "
+                    f"{self.label} unavailable after {attempt + 1} attempt(s) "
                     f"and {time.monotonic() - started:.0f}s: {problem}")
             delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
-            LOGGER.warning("openai:%s: %s; retrying in %.0fs", self.model, problem, delay)
+            LOGGER.warning("%s: %s; retrying in %.0fs", self.label, problem, delay)
             self.sleep(delay)
             attempt += 1
 
@@ -256,13 +285,13 @@ class OpenAICompatClient:
             return 0.0
         if self.prices is None:
             raise BudgetExhaustedError(
-                f"openai:{self.model} has no price, so OPENAI_BUDGET_USD can't be enforced for it: set "
-                f"OPENAI_PRICE_{re.sub(r'[^A-Za-z0-9]+', '_', self.model).upper()}=input,cached_input,output "
+                f"{self.label} has no price, so {self.env}_BUDGET_USD can't be enforced for it: set "
+                f"{self.env}_PRICE_{re.sub(r'[^A-Za-z0-9]+', '_', self.model).upper()}=input,cached_input,output "
                 "(USD per 1M tokens)")
         output_cap = int(payload.get("max_completion_tokens") or UNBOUNDED_OUTPUT_TOKENS)
         input_tokens = len(json.dumps(payload)) // 3 + 16  # generous: a token is usually about 4 characters
         amount = self.prices.cost(input_tokens, 0, output_cap)
-        tracker().reserve(self.budget[0], self.budget[1], amount, f"this openai:{self.model} request")
+        tracker().reserve(self.budget[0], self.budget[1], amount, f"this {self.label} request")
         return amount
 
     def _settle(self, held: float, actual: float) -> None:
@@ -279,7 +308,7 @@ class OpenAICompatClient:
         cost = self.prices.cost(int(usage.get("prompt_tokens") or 0), cached, int(usage.get("completion_tokens") or 0))
         if self.budget:
             spent = tracker().budgets().get(self.budget[0], {}).get("spent", 0.0)
-            LOGGER.info("openai:%s cost $%.4f; budget %s: $%.4f of $%.2f spent", self.model, cost,
+            LOGGER.info("%s cost $%.4f; budget %s: $%.4f of $%.2f spent", self.label, cost,
                         self.budget[0].removeprefix("budget:"), float(spent) + cost, self.budget[1])
         return cost
 
@@ -294,5 +323,5 @@ class OpenAICompatClient:
         if wait is not None and wait <= MAX_RATE_LIMIT_WAIT:
             return max(wait, 0.5)
         tracker().bench(self.quota_key, wait)
-        LOGGER.warning("openai:%s rate limited (%s); benched", self.model, detail)
+        LOGGER.warning("%s rate limited (%s); benched", self.label, detail)
         return None
