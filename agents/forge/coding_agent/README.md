@@ -226,7 +226,10 @@ FORGE_CODING_AGENT_QUALITY_QA_LEAD_MODEL=openai:@general
   off most. Developers can stay local.
 - **Structured replies:** the agent's JSON Schema goes in `response_format`
   (`json_schema`, not strict, because strict mode needs every field required).
-  Models and servers differ, so the client adapts once per model and remembers it:
+  Models and servers differ, so the client adapts once per model and server, and
+  remembers it with the usage counts (`~/.alisa/forge/gemini_usage.json`). Each
+  lesson shows up once on the provider's dashboard as an HTTP 400 "Invalid
+  request", which isn't billed, and a restart doesn't learn it again:
   - a parameter the model refuses (`temperature` on reasoning models,
     `reasoning_effort` on others) is dropped;
   - without `json_schema` support it uses `json_object`, with the schema in the

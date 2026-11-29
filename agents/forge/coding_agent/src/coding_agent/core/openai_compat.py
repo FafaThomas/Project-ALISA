@@ -81,11 +81,16 @@ class OpenAICompatClient:
         self.reasoning_effort = (env_value("OPENAI_REASONING_EFFORT") or "").strip()
         cap = env_value("OPENAI_MAX_OUTPUT_TOKENS")
         self.max_output_tokens = int(cap) if cap and cap.isdigit() and int(cap) > 0 else None
-        self.schema_mode = "json_schema"  # then "json_object", then "text"
-        self.dropped: set[str] = set()
         self.sleep = time.sleep
         self.quota_key = f"openai:{self.model}"
         self.last_usage: dict[str, int] = {}
+        # What earlier processes learned about this model on this server (no 400 to relearn it).
+        from .quota import tracker
+
+        learned = tracker().learned(self.quota_key)
+        same_server = learned.get("base") == self.base_url
+        self.schema_mode = (learned.get("schema_mode") if same_server else None) or "json_schema"  # then json_object, text
+        self.dropped: set[str] = set(learned.get("dropped") or []) if same_server else set()
 
     def unload(self) -> bool:
         return True  # nothing held locally
@@ -123,20 +128,29 @@ class OpenAICompatClient:
         return payload
 
     def _adapt(self, error: dict[str, Any], payload: dict[str, Any]) -> bool:
-        """After HTTP 400: drop what the model or server refused. True when there is something to retry."""
+        """After HTTP 400: drop what the model or server refused, and remember it. True when there is
+        something to retry."""
         param = str(error.get("param") or "")
         message = str(error.get("message") or "")
+        adapted = False
         for name in DROPPABLE:
             if name in payload and (param == name or name in message):
                 self.dropped.add(name)
                 LOGGER.info("openai:%s does not accept %s; sending without it", self.model, name)
-                return True
-        if "response_format" in payload and (param.startswith("response_format") or "response_format" in message
-                                             or "json_schema" in message or "json_object" in message):
+                adapted = True
+                break
+        if not adapted and "response_format" in payload and (
+                param.startswith("response_format") or "response_format" in message
+                or "json_schema" in message or "json_object" in message):
             self.schema_mode = "json_object" if self.schema_mode == "json_schema" else "text"
             LOGGER.info("openai:%s: structured output not supported as sent; using %s", self.model, self.schema_mode)
-            return True
-        return False
+            adapted = True
+        if adapted:
+            from .quota import tracker
+
+            tracker().remember(self.quota_key, base=self.base_url, dropped=sorted(self.dropped),
+                               schema_mode=self.schema_mode)
+        return adapted
 
     # ------------------------------------------------------------------- reply
     def generate_json(

@@ -91,6 +91,16 @@ def test_a_refused_parameter_is_dropped_and_stays_dropped(client):
     assert "temperature" not in client.sent[2] and client.sleeps == []
 
 
+def test_what_a_model_refuses_is_remembered_by_the_next_process(client, monkeypatch):
+    client.replies += [http_error(400, {"message": "Unsupported value: 'temperature'", "param": "temperature"}),
+                       reply({"a": 1})]
+    client.generate_json("s", "p", schema=FILES_SCHEMA, temperature=0.2)
+    later = OpenAICompatClient("big-model")  # e.g. after the service restarted
+    assert "temperature" not in later._payload("s", "p", FILES_SCHEMA, 0.2)
+    elsewhere = OpenAICompatClient("big-model", base_url="https://openrouter.ai/api/v1")
+    assert elsewhere._payload("s", "p", FILES_SCHEMA, 0.2)["temperature"] == 0.2  # another server: not assumed
+
+
 def test_without_json_schema_support_the_schema_goes_into_the_prompt(client):
     client.replies += [
         http_error(400, {"message": "response_format json_schema is not supported", "param": "response_format"}),

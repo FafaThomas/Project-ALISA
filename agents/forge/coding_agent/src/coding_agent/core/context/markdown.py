@@ -132,17 +132,20 @@ class MarkdownContextProvider:
         path = PurePosixPath(rel)
         return path.suffix.lower() in SOURCE_SUFFIXES or path.name.lower() in SPECIAL_NAMES
 
-    def rank_files(self, query: str, exclude: set[str]) -> list[tuple[float, str]]:
+    def rank_files(self, query: str, exclude: set[str], read: Reader | None = None) -> list[tuple[float, str]]:
+        """Source files by relevance to ``query``. ``read`` gives a file's content as the team sees it
+        now (the run's changes included); without it, the files on disk."""
         terms = Counter(tokenize(query))
         if not terms:
             return []
+        read = read or self.workspace.read_text
         ranked: list[tuple[float, str]] = []
         for rel in self.files():
             if rel in exclude or not self._is_source(rel):
                 continue
             path_tokens = set(tokenize(rel))
             score = sum(3.0 * weight for term, weight in terms.items() if term in path_tokens)
-            text = self.workspace.read_text(rel)
+            text = read(rel)
             if text:
                 lowered = text.lower()
                 score += sum(min(lowered.count(term), 5) * 0.5 for term in terms)
@@ -151,8 +154,8 @@ class MarkdownContextProvider:
         ranked.sort(key=lambda item: (-item[0], item[1]))
         return ranked
 
-    def excerpt(self, rel: str, query: str, limit: int) -> str:
-        text = self.workspace.read_text(rel) or ""
+    def excerpt(self, rel: str, query: str, limit: int, read: Reader | None = None) -> str:
+        text = (read or self.workspace.read_text)(rel) or ""
         if len(text) <= limit:
             return text
         terms = set(tokenize(query))
@@ -199,8 +202,11 @@ class MarkdownContextProvider:
         if role.kind == "reviewer":
             return bundle  # reviewers get the proposed changes directly
         exclude = set(focus_files or [])
-        for score, rel in self.rank_files(query, exclude)[: self.max_excerpt_files]:
-            bundle.add(f"Related source {rel}", self.excerpt(rel, query, self.excerpt_chars), f"score {score:.1f}", 40)
+        # Through ``reader``: a file this run already changed is shown as changed. Read from disk, a repair
+        # saw the version from before the run and reported the build "not applied".
+        for score, rel in self.rank_files(query, exclude, reader)[: self.max_excerpt_files]:
+            bundle.add(f"Related source {rel}", self.excerpt(rel, query, self.excerpt_chars, reader),
+                       f"score {score:.1f}", 40)
         return bundle
 
     def relevant_files(self, query: str, limit: int = 6) -> list[str]:
